@@ -1,0 +1,2 @@
+[console_scripts]
+cli-anything-openbot = cli_anything.openbot.openbot_cli:cli

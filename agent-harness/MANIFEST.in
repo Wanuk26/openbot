@@ -1,0 +1,5 @@
+include README.md
+include LICENSE
+recursive-include cli_anything/openbot/skills *.md
+recursive-include cli_anything/openbot/utils repl_skin.py
+recursive-include cli_anything/openbot/tests *.py
