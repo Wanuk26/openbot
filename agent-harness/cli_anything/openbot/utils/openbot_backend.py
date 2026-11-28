@@ -1,8 +1,13 @@
-"""OpenBot backend integration via ACP (Agent Client Protocol)."""
+"""OpenBot backend integration — real architecture: Server Mode (Unix socket HTTP) + Dev Automation (CDP).
+
+OpenBot does NOT expose an ACP server. It is an ACP CLIENT (connects to Codex, Claude, etc.).
+It provides:
+1. Server Mode (OPENBOT_SERVER=1) — Unix socket HTTP API for hosted server setup
+2. Dev Automation (scripts/dev-automation/cli.ts) — CDP-based browser automation
+"""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import shutil
@@ -10,13 +15,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Optional, AsyncGenerator
-
-try:
-    import websockets
-    WEBSOCKETS_AVAILABLE = True
-except ImportError:
-    WEBSOCKETS_AVAILABLE = False
+from typing import Any, Optional
 
 
 class OpenBotBackendError(Exception):
@@ -29,14 +28,25 @@ class OpenBotNotFoundError(OpenBotBackendError):
     pass
 
 
-class ACPConnectionError(OpenBotBackendError):
-    """Failed to connect via ACP."""
+class ServerModeError(OpenBotBackendError):
+    """Server mode operation failed."""
+    pass
+
+
+class DevAutomationError(OpenBotBackendError):
+    """Dev automation operation failed."""
     pass
 
 
 def find_openbot() -> str:
-    """Find OpenBot executable."""
-    # Check common locations
+    """Find OpenBot executable or bun script entry point."""
+    # Check for bun script first (source mode)
+    repo_root = Path(__file__).resolve().parents[4]  # openbot repo root
+    dev_auto_script = repo_root / "scripts" / "dev-automation" / "cli.ts"
+    if dev_auto_script.exists():
+        return f"bun:{dev_auto_script}"
+    
+    # Check for installed binary
     candidates = [
         shutil.which("openbot"),
         os.path.expanduser("~/.local/bin/openbot"),
@@ -44,7 +54,6 @@ def find_openbot() -> str:
         "/opt/openbot/openbot",
     ]
     
-    # Check AppImage
     home = Path.home()
     appimages = list(home.glob("OpenBot-*.AppImage"))
     if appimages:
@@ -55,30 +64,23 @@ def find_openbot() -> str:
             return candidate
     
     raise OpenBotNotFoundError(
-        "OpenBot not found. Install from https://github.com/nightly-labs/openbot/releases\n"
+        "OpenBot not found. Install from source: git clone https://github.com/nightly-labs/openbot && cd openbot && bun install\n"
         "Or run: curl -fsSL https://raw.githubusercontent.com/nightly-labs/openbot/main/scripts/install-server.sh | sudo bash"
     )
 
 
-def find_openbot_cli() -> Optional[str]:
-    """Find OpenBot CLI if available (server mode)."""
-    # OpenBot server mode runs via `openbot` command with env vars
-    try:
-        return find_openbot()
-    except OpenBotNotFoundError:
-        return None
-
-
 def verify_openbot_executable(path: str) -> bool:
-    """Verify OpenBot executable exists and can run --version."""
+    """Verify OpenBot executable exists and can run --version or bun script."""
     if not path:
         return False
     try:
-        # Check file exists and is executable
+        if path.startswith("bun:"):
+            # bun script - verify bun exists and script exists
+            script_path = path[4:]
+            return shutil.which("bun") is not None and Path(script_path).exists()
         p = Path(path)
         if not p.exists() or not p.is_file():
             return False
-        # Try to run --version (with timeout)
         result = subprocess.run(
             [path, "--version"],
             capture_output=True,
@@ -90,167 +92,58 @@ def verify_openbot_executable(path: str) -> bool:
         return False
 
 
-class ACPClient:
-    """ACP (Agent Client Protocol) client for communicating with OpenBot."""
+class ServerModeClient:
+    """Client for OpenBot Server Mode (OPENBOT_SERVER=1) — Unix socket HTTP API."""
     
-    def __init__(self, endpoint: str = "stdio"):
-        self.endpoint = endpoint
-        self.process: Optional[subprocess.Popen] = None
-        self.ws = None
-        self._request_id = 0
-        self._pending: dict[int, asyncio.Future] = {}
-    
-    async def connect_stdio(self, openbot_path: str, workspace: Optional[str] = None) -> None:
-        """Connect via stdio (ACP over stdin/stdout)."""
-        env = os.environ.copy()
-        if workspace:
-            env["OPENBOT_WORKSPACE"] = workspace
-        env["OPENBOT_ACP"] = "1"  # Enable ACP mode
-        
-        self.process = subprocess.Popen(
-            [openbot_path],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            text=True,
-            bufsize=1,
-        )
-        
-        # Start reader task
-        asyncio.create_task(self._read_stdout())
-    
-    async def connect_ws(self, url: str) -> None:
-        """Connect via WebSocket."""
-        if not WEBSOCKETS_AVAILABLE:
-            raise ACPConnectionError("websockets package not installed. pip install websockets")
-        self.ws = await websockets.connect(url)
-        asyncio.create_task(self._read_ws())
-    
-    async def _read_stdout(self) -> None:
-        """Read responses from stdout."""
-        if not self.process or not self.process.stdout:
-            return
-        loop = asyncio.get_event_loop()
-        while True:
-            line = await loop.run_in_executor(None, self.process.stdout.readline)
-            if not line:
-                break
-            line = line.strip()
-            if line:
-                await self._handle_message(line)
-    
-    async def _read_ws(self) -> None:
-        """Read responses from WebSocket."""
-        if not self.ws:
-            return
-        async for message in self.ws:
-            await self._handle_message(message)
-    
-    async def _handle_message(self, message: str) -> None:
-        """Handle incoming ACP message."""
-        try:
-            data = json.loads(message)
-            req_id = data.get("id")
-            if req_id in self._pending:
-                future = self._pending.pop(req_id)
-                if "error" in data:
-                    future.set_exception(Exception(data["error"]))
-                else:
-                    future.set_result(data.get("result"))
-            # Handle notifications (no id)
-        except json.JSONDecodeError:
-            pass
-    
-    async def request(self, method: str, params: dict = None) -> Any:
-        """Send ACP request and wait for response."""
-        self._request_id += 1
-        req_id = self._request_id
-        future = asyncio.get_event_loop().create_future()
-        self._pending[req_id] = future
-        
-        message = {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": method,
-            "params": params or {},
-        }
-        
-        await self._send(json.dumps(message))
-        
-        try:
-            return await asyncio.wait_for(future, timeout=30.0)
-        except asyncio.TimeoutError:
-            self._pending.pop(req_id, None)
-            raise ACPConnectionError(f"Request {method} timed out")
-    
-    async def _send(self, message: str) -> None:
-        """Send message via current transport."""
-        if self.process and self.process.stdin:
-            self.process.stdin.write(message + "\n")
-            self.process.stdin.flush()
-        elif self.ws:
-            await self.ws.send(message)
-        else:
-            raise ACPConnectionError("Not connected")
-    
-    async def close(self) -> None:
-        """Close connection."""
-        if self.process:
-            self.process.terminate()
-            try:
-                await asyncio.wait_for(asyncio.get_event_loop().run_in_executor(None, self.process.wait), timeout=5)
-            except asyncio.TimeoutError:
-                self.process.kill()
-        if self.ws:
-            await self.ws.close()
-
-
-class OpenBotBackend:
-    """High-level OpenBot backend for CLI operations."""
-    
-    def __init__(self, session_path: Optional[str] = None, openbot_path: Optional[str] = None):
-        self.session_path = session_path
-        self.openbot_path = openbot_path or find_openbot_cli()
-        self._acp: Optional[ACPClient] = None
+    def __init__(self, openbot_path: str, runtime_dir: Optional[str] = None):
+        self.openbot_path = openbot_path
+        self.runtime_dir = runtime_dir or os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        self.socket_path = Path(self.runtime_dir) / "control.sock"
         self._server_process: Optional[subprocess.Popen] = None
     
     def is_available(self) -> bool:
-        """Check if OpenBot is available and executable."""
-        return self.openbot_path is not None and verify_openbot_executable(self.openbot_path)
+        """Check if server mode can run (Linux + runtime dir)."""
+        if sys.platform != "linux":
+            return False
+        return Path(self.runtime_dir).exists() and os.access(self.runtime_dir, os.W_OK)
     
-    def start_server(self, workspace: Optional[str] = None, port: int = 0) -> dict[str, Any]:
+    def start_server(self, setup_page_port: Optional[int] = None) -> dict[str, Any]:
         """Start OpenBot in server mode (headless)."""
         if not self.openbot_path:
             raise OpenBotNotFoundError("OpenBot not found")
         
         env = os.environ.copy()
         env["OPENBOT_SERVER"] = "1"
-        env["OPENBOT_HOSTED_SERVER"] = "1"
-        if workspace:
-            env["OPENBOT_WORKSPACE"] = workspace
-        if port:
-            env["OPENBOT_PORT"] = str(port)
+        env["XDG_RUNTIME_DIR"] = self.runtime_dir
+        if setup_page_port:
+            env["OPENBOT_SETUP_PAGE_PORT"] = str(setup_page_port)
+        
+        if self.openbot_path.startswith("bun:"):
+            script_path = self.openbot_path[4:]
+            cmd = ["bun", "run", script_path]
+        else:
+            cmd = [self.openbot_path]
         
         self._server_process = subprocess.Popen(
-            [self.openbot_path],
+            cmd,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
         
-        # Wait for server to start
-        time.sleep(3)
-        
-        # Check if process is still alive
-        if self._server_process.poll() is not None:
-            stdout, stderr = self._server_process.communicate()
-            raise OpenBotBackendError(f"OpenBot server failed to start: {stderr.decode()}")
+        # Wait for socket to appear
+        for _ in range(30):
+            if self.socket_path.exists():
+                break
+            time.sleep(0.1)
+        else:
+            self.stop_server()
+            raise ServerModeError("Control socket did not appear")
         
         return {
             "status": "started",
             "pid": self._server_process.pid,
-            "workspace": workspace,
+            "socket": str(self.socket_path),
         }
     
     def stop_server(self) -> dict[str, Any]:
@@ -265,117 +158,404 @@ class OpenBotBackend:
             return {"status": "stopped"}
         return {"status": "not_running"}
     
-    async def connect_acp(self, workspace: Optional[str] = None) -> ACPClient:
-        """Connect to OpenBot via ACP."""
-        if not self.openbot_path:
-            raise OpenBotNotFoundError("OpenBot not found")
+    def _request(self, method: str, path: str, body: dict = None) -> dict[str, Any]:
+        """Make HTTP request via Unix socket using curl."""
+        socket = str(self.socket_path)
+        url = f"http://unix:{socket}{path}"
         
-        self._acp = ACPClient()
-        await self._acp.connect_stdio(self.openbot_path, workspace)
-        return self._acp
+        cmd = ["curl", "-s", "-X", method, url]
+        if body:
+            cmd.extend(["-H", "Content-Type: application/x-www-form-urlencoded", "-d", "&".join(f"{k}={v}" for k, v in body.items())])
+        
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        if result.returncode != 0:
+            raise ServerModeError(f"Request failed: {result.stderr}")
+        
+        # Parse key=value response format
+        lines = result.stdout.strip().split("\n")
+        resp = {}
+        for line in lines:
+            if "=" in line:
+                k, v = line.split("=", 1)
+                resp[k] = v
+        return resp
     
-    async def create_agent(
-        self,
-        name: str,
-        provider: str,
-        model: Optional[str] = None,
-        instructions: Optional[str] = None,
-        workspace: Optional[str] = None,
-    ) -> dict[str, Any]:
-        """Create an agent via ACP."""
-        if not self._acp:
-            await self.connect_acp(workspace)
-        
-        params = {
-            "name": name,
-            "provider": provider,
-        }
-        if model:
-            params["model"] = model
-        if instructions:
-            params["instructions"] = instructions
-        
-        return await self._acp.request("agent/create", params)
+    def status(self) -> dict[str, Any]:
+        """GET /v1/status"""
+        return self._request("GET", "/v1/status")
     
-    async def send_message(
-        self,
-        agent_id: str,
-        message: str,
-        workspace: Optional[str] = None,
-    ) -> dict[str, Any]:
-        """Send message to agent via ACP."""
-        if not self._acp:
-            await self.connect_acp(workspace)
-        
-        return await self._acp.request("agent/message", {
-            "agentId": agent_id,
-            "message": message,
-        })
+    def login_start(self, email: str, name: Optional[str] = None) -> dict[str, Any]:
+        """POST /v1/login/start"""
+        body = {"email": email}
+        if name:
+            body["name"] = name
+        return self._request("POST", "/v1/login/start", body)
     
-    async def list_agents(self, workspace: Optional[str] = None) -> dict[str, Any]:
-        """List agents via ACP."""
-        if not self._acp:
-            await self.connect_acp(workspace)
-        
-        return await self._acp.request("agent/list", {})
+    def login_verify(self, challenge: str, code: str, name: Optional[str] = None) -> dict[str, Any]:
+        """POST /v1/login/verify"""
+        body = {"challenge": challenge, "code": code}
+        if name:
+            body["name"] = name
+        return self._request("POST", "/v1/login/verify", body)
     
-    async def get_agent(self, agent_id: str, workspace: Optional[str] = None) -> dict[str, Any]:
-        """Get agent info via ACP."""
-        if not self._acp:
-            await self.connect_acp(workspace)
-        
-        return await self._acp.request("agent/get", {"agentId": agent_id})
+    def login_claim(self, claim: str, name: Optional[str] = None) -> dict[str, Any]:
+        """POST /v1/login/claim"""
+        body = {"claim": claim}
+        if name:
+            body["name"] = name
+        return self._request("POST", "/v1/login/claim", body)
     
-    async def close(self) -> None:
-        """Close all connections."""
-        if self._acp:
-            await self._acp.close()
-            self._acp = None
-        self.stop_server()
+    def set_name(self, name: str) -> dict[str, Any]:
+        """POST /v1/name"""
+        return self._request("POST", "/v1/name", {"name": name})
+    
+    def mobile_connect(self) -> dict[str, Any]:
+        """POST /v1/mobile-connect"""
+        return self._request("POST", "/v1/mobile-connect", {})
+    
+    def logout(self) -> dict[str, Any]:
+        """POST /v1/logout"""
+        return self._request("POST", "/v1/logout", {})
 
 
-# Sync wrapper for CLI commands
+class DevAutomationClient:
+    """Client for OpenBot Dev Automation (scripts/dev-automation/cli.ts) — CDP-based."""
+    
+    def __init__(self, openbot_path: str):
+        self.openbot_path = openbot_path
+    
+    def _run(self, args: list[str]) -> dict[str, Any]:
+        """Run dev-automation command."""
+        if self.openbot_path.startswith("bun:"):
+            script_path = self.openbot_path[4:]
+            cmd = ["bun", "run", script_path] + args
+        else:
+            # For binary, would need dev-automation bundled - not typical
+            raise OpenBotBackendError("Dev automation requires source mode (bun)")
+        
+        env = os.environ.copy()
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+        )
+        if result.returncode != 0:
+            raise DevAutomationError(f"Command failed: {result.stderr}")
+        
+        try:
+            return json.loads(result.stdout)
+        except json.JSONDecodeError:
+            return {"raw": result.stdout}
+    
+    def instances(self) -> dict[str, Any]:
+        """List dev instances."""
+        return self._run(["instances"])
+    
+    def pages(self, instance: Optional[str] = None, port: Optional[int] = None) -> dict[str, Any]:
+        """List pages in instance."""
+        args = ["pages"]
+        if instance:
+            args.extend(["--instance", instance])
+        if port:
+            args.extend(["--port", str(port)])
+        return self._run(args)
+    
+    def snapshot(self, instance: Optional[str] = None, port: Optional[int] = None, wait_for: Optional[str] = None) -> dict[str, Any]:
+        """Take page snapshot."""
+        args = ["snapshot"]
+        if instance:
+            args.extend(["--instance", instance])
+        if port:
+            args.extend(["--port", str(port)])
+        if wait_for:
+            args.extend(["--wait-for", wait_for])
+        return self._run(args)
+    
+    def click(self, role: str, name: str, instance: Optional[str] = None, port: Optional[int] = None, 
+              wait_for: Optional[str] = None, exact: bool = False, allow_mutations: bool = False) -> dict[str, Any]:
+        """Click element by role."""
+        args = ["click", "--role", role, "--name", name]
+        if instance:
+            args.extend(["--instance", instance])
+        if port:
+            args.extend(["--port", str(port)])
+        if wait_for:
+            args.extend(["--wait-for", wait_for])
+        if exact:
+            args.append("--exact")
+        if allow_mutations:
+            args.append("--allow-mutations")
+        return self._run(args)
+    
+    def type_text(self, role: str, name: str, text: str, instance: Optional[str] = None, port: Optional[int] = None,
+                  wait_for: Optional[str] = None, exact: bool = False, submit: bool = False, 
+                  allow_mutations: bool = False) -> dict[str, Any]:
+        """Type text into element."""
+        args = ["type", "--role", role, "--name", name, "--text", text]
+        if instance:
+            args.extend(["--instance", instance])
+        if port:
+            args.extend(["--port", str(port)])
+        if wait_for:
+            args.extend(["--wait-for", wait_for])
+        if exact:
+            args.append("--exact")
+        if submit:
+            args.append("--submit")
+        if allow_mutations:
+            args.append("--allow-mutations")
+        return self._run(args)
+    
+    def screenshot(self, instance: Optional[str] = None, port: Optional[int] = None, 
+                   wait_for: Optional[str] = None, out: Optional[str] = None) -> dict[str, Any]:
+        """Take screenshot."""
+        args = ["screenshot"]
+        if instance:
+            args.extend(["--instance", instance])
+        if port:
+            args.extend(["--port", str(port)])
+        if wait_for:
+            args.extend(["--wait-for", wait_for])
+        if out:
+            args.extend(["--out", out])
+        return self._run(args)
+    
+    def record(self, instance: Optional[str] = None, port: Optional[int] = None,
+               wait_for: Optional[str] = None, duration: int = 60000, out: Optional[str] = None) -> dict[str, Any]:
+        """Record video."""
+        args = ["record", "--duration", str(duration)]
+        if instance:
+            args.extend(["--instance", instance])
+        if port:
+            args.extend(["--port", str(port)])
+        if wait_for:
+            args.extend(["--wait-for", wait_for])
+        if out:
+            args.extend(["--out", out])
+        return self._run(args)
+    
+    def cpu_profile(self, instance: Optional[str] = None, port: Optional[int] = None,
+                    duration: int = 60000, interval: int = 5000, label: str = "run",
+                    compare: Optional[str] = None, out: Optional[str] = None) -> dict[str, Any]:
+        """Profile CPU."""
+        args = ["cpu", "--duration", str(duration), "--interval", str(interval), "--label", label]
+        if instance:
+            args.extend(["--instance", instance])
+        if port:
+            args.extend(["--port", str(port)])
+        if compare:
+            args.extend(["--compare", compare])
+        if out:
+            args.extend(["--out", out])
+        return self._run(args)
+    
+    def memory_profile(self, instance: Optional[str] = None, port: Optional[int] = None,
+                       label: str = "run", heap_snapshot: Optional[str] = None, 
+                       out: Optional[str] = None) -> dict[str, Any]:
+        """Profile memory."""
+        args = ["memory", "--label", label]
+        if instance:
+            args.extend(["--instance", instance])
+        if port:
+            args.extend(["--port", str(port)])
+        if heap_snapshot:
+            args.extend(["--heap-snapshot", heap_snapshot])
+        if out:
+            args.extend(["--out", out])
+        return self._run(args)
+
+
+class OpenBotBackend:
+    """High-level OpenBot backend combining Server Mode + Dev Automation."""
+    
+    def __init__(self, openbot_path: Optional[str] = None):
+        self.openbot_path = openbot_path or find_openbot()
+        self._server: Optional[ServerModeClient] = None
+        self._dev_auto: Optional[DevAutomationClient] = None
+    
+    def is_available(self) -> bool:
+        """Check if OpenBot is available."""
+        return verify_openbot_executable(self.openbot_path)
+    
+    def get_server_client(self) -> ServerModeClient:
+        """Get or create Server Mode client."""
+        if self._server is None:
+            self._server = ServerModeClient(self.openbot_path)
+        return self._server
+    
+    def get_dev_automation_client(self) -> DevAutomationClient:
+        """Get or create Dev Automation client."""
+        if self._dev_auto is None:
+            self._dev_auto = DevAutomationClient(self.openbot_path)
+        return self._dev_auto
+    
+    # Server Mode operations
+    def server_start(self, setup_page_port: Optional[int] = None) -> dict[str, Any]:
+        """Start Server Mode."""
+        server = self.get_server_client()
+        if not server.is_available():
+            raise ServerModeError("Server mode requires Linux with XDG_RUNTIME_DIR")
+        return server.start_server(setup_page_port)
+    
+    def server_stop(self) -> dict[str, Any]:
+        """Stop Server Mode."""
+        if self._server:
+            return self._server.stop_server()
+        return {"status": "not_running"}
+    
+    def server_status(self) -> dict[str, Any]:
+        """Get Server Mode status."""
+        server = self.get_server_client()
+        return server.status()
+    
+    def server_login_start(self, email: str, name: Optional[str] = None) -> dict[str, Any]:
+        """Start login flow."""
+        server = self.get_server_client()
+        return server.login_start(email, name)
+    
+    def server_login_verify(self, challenge: str, code: str, name: Optional[str] = None) -> dict[str, Any]:
+        """Verify login code."""
+        server = self.get_server_client()
+        return server.login_verify(challenge, code, name)
+    
+    def server_login_claim(self, claim: str, name: Optional[str] = None) -> dict[str, Any]:
+        """Claim login with server claim."""
+        server = self.get_server_client()
+        return server.login_claim(claim, name)
+    
+    def server_set_name(self, name: str) -> dict[str, Any]:
+        """Set server name."""
+        server = self.get_server_client()
+        return server.set_name(name)
+    
+    def server_mobile_connect(self) -> dict[str, Any]:
+        """Create mobile connect QR."""
+        server = self.get_server_client()
+        return server.mobile_connect()
+    
+    def server_logout(self) -> dict[str, Any]:
+        """Logout."""
+        server = self.get_server_client()
+        return server.logout()
+    
+    # Dev Automation operations
+    def dev_instances(self) -> dict[str, Any]:
+        """List dev instances."""
+        return self.get_dev_automation_client().instances()
+    
+    def dev_pages(self, instance: Optional[str] = None, port: Optional[int] = None) -> dict[str, Any]:
+        """List pages."""
+        return self.get_dev_automation_client().pages(instance, port)
+    
+    def dev_snapshot(self, instance: Optional[str] = None, port: Optional[int] = None, wait_for: Optional[str] = None) -> dict[str, Any]:
+        """Take page snapshot."""
+        return self.get_dev_automation_client().snapshot(instance, port, wait_for)
+    
+    def dev_click(self, role: str, name: str, instance: Optional[str] = None, port: Optional[int] = None,
+                  wait_for: Optional[str] = None, exact: bool = False, allow_mutations: bool = False) -> dict[str, Any]:
+        """Click element."""
+        return self.get_dev_automation_client().click(role, name, instance, port, wait_for, exact, allow_mutations)
+    
+    def dev_type(self, role: str, name: str, text: str, instance: Optional[str] = None, port: Optional[int] = None,
+                 wait_for: Optional[str] = None, exact: bool = False, submit: bool = False, allow_mutations: bool = False) -> dict[str, Any]:
+        """Type text."""
+        return self.get_dev_automation_client().type_text(role, name, text, instance, port, wait_for, exact, submit, allow_mutations)
+    
+    def dev_screenshot(self, instance: Optional[str] = None, port: Optional[int] = None, 
+                       wait_for: Optional[str] = None, out: Optional[str] = None) -> dict[str, Any]:
+        """Take screenshot."""
+        return self.get_dev_automation_client().screenshot(instance, port, wait_for, out)
+    
+    def dev_record(self, instance: Optional[str] = None, port: Optional[int] = None,
+                   wait_for: Optional[str] = None, duration: int = 60000, out: Optional[str] = None) -> dict[str, Any]:
+        """Record video."""
+        return self.get_dev_automation_client().record(instance, port, wait_for, duration, out)
+    
+    def dev_cpu(self, instance: Optional[str] = None, port: Optional[int] = None,
+                duration: int = 60000, interval: int = 5000, label: str = "run",
+                compare: Optional[str] = None, out: Optional[str] = None) -> dict[str, Any]:
+        """Profile CPU."""
+        return self.get_dev_automation_client().cpu_profile(instance, port, duration, interval, label, compare, out)
+    
+    def dev_memory(self, instance: Optional[str] = None, port: Optional[int] = None,
+                   label: str = "run", heap_snapshot: Optional[str] = None, out: Optional[str] = None) -> dict[str, Any]:
+        """Profile memory."""
+        return self.get_dev_automation_client().memory_profile(instance, port, label, heap_snapshot, out)
+
+
 class OpenBotBackendSync:
     """Synchronous wrapper for OpenBotBackend."""
     
-    def __init__(self, session_path: Optional[str] = None, openbot_path: Optional[str] = None):
-        self._backend = OpenBotBackend(session_path, openbot_path)
+    def __init__(self, openbot_path: Optional[str] = None):
+        self._backend = OpenBotBackend(openbot_path)
     
     def is_available(self) -> bool:
         return self._backend.is_available()
     
-    def start_server(self, workspace: Optional[str] = None, port: int = 0) -> dict[str, Any]:
-        return self._backend.start_server(workspace, port)
+    # Server Mode
+    def server_start(self, setup_page_port: Optional[int] = None) -> dict[str, Any]:
+        return self._backend.server_start(setup_page_port)
     
-    def stop_server(self) -> dict[str, Any]:
-        return self._backend.stop_server()
+    def server_stop(self) -> dict[str, Any]:
+        return self._backend.server_stop()
     
-    def create_agent(
-        self,
-        name: str,
-        provider: str,
-        model: Optional[str] = None,
-        instructions: Optional[str] = None,
-        workspace: Optional[str] = None,
-    ) -> dict[str, Any]:
-        return asyncio.run(self._backend.create_agent(name, provider, model, instructions, workspace))
+    def server_status(self) -> dict[str, Any]:
+        return self._backend.server_status()
     
-    def send_message(
-        self,
-        agent_id: str,
-        message: str,
-        workspace: Optional[str] = None,
-    ) -> dict[str, Any]:
-        return asyncio.run(self._backend.send_message(agent_id, message, workspace))
+    def server_login_start(self, email: str, name: Optional[str] = None) -> dict[str, Any]:
+        return self._backend.server_login_start(email, name)
     
-    def list_agents(self, workspace: Optional[str] = None) -> dict[str, Any]:
-        return asyncio.run(self._backend.list_agents(workspace))
+    def server_login_verify(self, challenge: str, code: str, name: Optional[str] = None) -> dict[str, Any]:
+        return self._backend.server_login_verify(challenge, code, name)
     
-    def get_agent(self, agent_id: str, workspace: Optional[str] = None) -> dict[str, Any]:
-        return asyncio.run(self._backend.get_agent(agent_id, workspace))
+    def server_login_claim(self, claim: str, name: Optional[str] = None) -> dict[str, Any]:
+        return self._backend.server_login_claim(claim, name)
     
-    def close(self) -> None:
-        asyncio.run(self._backend.close())
+    def server_set_name(self, name: str) -> dict[str, Any]:
+        return self._backend.server_set_name(name)
+    
+    def server_mobile_connect(self) -> dict[str, Any]:
+        return self._backend.server_mobile_connect()
+    
+    def server_logout(self) -> dict[str, Any]:
+        return self._backend.server_logout()
+    
+    # Dev Automation
+    def dev_instances(self) -> dict[str, Any]:
+        return self._backend.dev_instances()
+    
+    def dev_pages(self, instance: Optional[str] = None, port: Optional[int] = None) -> dict[str, Any]:
+        return self._backend.dev_pages(instance, port)
+    
+    def dev_snapshot(self, instance: Optional[str] = None, port: Optional[int] = None, wait_for: Optional[str] = None) -> dict[str, Any]:
+        return self._backend.dev_snapshot(instance, port, wait_for)
+    
+    def dev_click(self, role: str, name: str, instance: Optional[str] = None, port: Optional[int] = None,
+                  wait_for: Optional[str] = None, exact: bool = False, allow_mutations: bool = False) -> dict[str, Any]:
+        return self._backend.dev_click(role, name, instance, port, wait_for, exact, allow_mutations)
+    
+    def dev_type(self, role: str, name: str, text: str, instance: Optional[str] = None, port: Optional[int] = None,
+                 wait_for: Optional[str] = None, exact: bool = False, submit: bool = False, allow_mutations: bool = False) -> dict[str, Any]:
+        return self._backend.dev_type(role, name, text, instance, port, wait_for, exact, submit, allow_mutations)
+    
+    def dev_screenshot(self, instance: Optional[str] = None, port: Optional[int] = None, 
+                       wait_for: Optional[str] = None, out: Optional[str] = None) -> dict[str, Any]:
+        return self._backend.dev_screenshot(instance, port, wait_for, out)
+    
+    def dev_record(self, instance: Optional[str] = None, port: Optional[int] = None,
+                   wait_for: Optional[str] = None, duration: int = 60000, out: Optional[str] = None) -> dict[str, Any]:
+        return self._backend.dev_record(instance, port, wait_for, duration, out)
+    
+    def dev_cpu(self, instance: Optional[str] = None, port: Optional[int] = None,
+                duration: int = 60000, interval: int = 5000, label: str = "run",
+                compare: Optional[str] = None, out: Optional[str] = None) -> dict[str, Any]:
+        return self._backend.dev_cpu(instance, port, duration, interval, label, compare, out)
+    
+    def dev_memory(self, instance: Optional[str] = None, port: Optional[int] = None,
+                   label: str = "run", heap_snapshot: Optional[str] = None, out: Optional[str] = None) -> dict[str, Any]:
+        return self._backend.dev_memory(instance, port, label, heap_snapshot, out)
 
 
 def get_backend() -> OpenBotBackendSync:

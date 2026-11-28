@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""OpenBot CLI - Agent-native interface for OpenBot workspace."""
+"""OpenBot CLI - Agent-native interface for OpenBot workspace (real architecture).
+
+OpenBot provides:
+1. Server Mode (OPENBOT_SERVER=1) — Unix socket HTTP API for hosted server setup
+2. Dev Automation (scripts/dev-automation/cli.ts) — CDP-based browser automation
+
+This CLI does NOT provide ACP agent management (OpenBot is an ACP client, not server).
+"""
 
 from __future__ import annotations
 
@@ -13,26 +20,18 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.history import FileHistory
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
 
-from cli_anything.openbot.core.project import ProjectManager, AgentInfo
 from cli_anything.openbot.utils.openbot_backend import (
     OpenBotBackendSync,
     OpenBotNotFoundError,
-    ACPConnectionError,
+    ServerModeError,
+    DevAutomationError,
 )
 from cli_anything.openbot.utils.repl_skin import ReplSkin
 
 
 # Global state
-project_manager: Optional[ProjectManager] = None
 backend: Optional[OpenBotBackendSync] = None
 skin = ReplSkin("openbot", version="1.0.0")
-
-
-def get_project() -> ProjectManager:
-    global project_manager
-    if project_manager is None:
-        project_manager = ProjectManager()
-    return project_manager
 
 
 def get_backend() -> OpenBotBackendSync:
@@ -47,11 +46,6 @@ def print_json(data: dict) -> None:
     click.echo(json.dumps(data, indent=2, ensure_ascii=False))
 
 
-def handle_error(ctx: click.Context, param: click.Parameter, value: bool) -> bool:
-    """Handle --json flag globally."""
-    return value
-
-
 @click.group(
     invoke_without_command=True,
     context_settings={"help_option_names": ["-h", "--help"]},
@@ -60,32 +54,30 @@ def handle_error(ctx: click.Context, param: click.Parameter, value: bool) -> boo
     "--json", "json_output", is_flag=True, help="Output as JSON"
 )
 @click.option(
-    "--session", "session_path", type=click.Path(), help="Session file path"
+    "--session", "session_path", type=click.Path(), help="Session file path (unused - kept for compatibility)"
 )
 @click.option(
-    "--workspace", "workspace_path", type=click.Path(), help="Workspace path"
+    "--workspace", "workspace_path", type=click.Path(), help="Workspace path (unused - kept for compatibility)"
 )
 @click.option(
-    "--dry-run", is_flag=True, help="Run without saving changes"
+    "--dry-run", is_flag=True, help="Run without saving changes (no-op for this architecture)"
 )
 @click.pass_context
 def cli(ctx: click.Context, json_output: bool, session_path: Optional[str], workspace_path: Optional[str], dry_run: bool) -> None:
-    """OpenBot CLI - Manage agents and workspaces from the command line.
-    
+    """OpenBot CLI - Server Mode & Dev Automation for AI Agents.
+
     Run without a subcommand to enter interactive REPL mode.
+
+    Note: OpenBot is an ACP CLIENT (connects to Codex, Claude, etc.), not an ACP server.
+    This CLI controls OpenBot's Server Mode (Unix socket HTTP) and Dev Automation (CDP).
     """
     ctx.ensure_object(dict)
     ctx.obj["json"] = json_output
     ctx.obj["session_path"] = session_path
     ctx.obj["workspace_path"] = workspace_path
     ctx.obj["dry_run"] = dry_run
-    
-    # Initialize project with session path
-    global project_manager
-    project_manager = ProjectManager(session_path) if session_path else ProjectManager()
-    
+
     if ctx.invoked_subcommand is None:
-        # Enter REPL mode
         run_repl(ctx.obj)
 
 
@@ -93,19 +85,18 @@ def run_repl(ctx_obj: dict) -> None:
     """Run interactive REPL session."""
     json_mode = ctx_obj.get("json", False)
     dry_run = ctx_obj.get("dry_run", False)
-    
+
     if not json_mode:
         skin.print_banner()
-        click.echo(f"Session: {project_manager.session_path}")
-        click.echo(f"Active agent: {project_manager.state.active_agent_id or 'none'}")
+        click.echo("OpenBot CLI - Server Mode & Dev Automation")
         click.echo("Type 'help' for commands, 'exit' to quit.\n")
-    
+
     history_file = Path.home() / ".openbot-cli-history"
     session = PromptSession(
         history=FileHistory(str(history_file)),
         auto_suggest=AutoSuggestFromHistory(),
     )
-    
+
     while True:
         try:
             if json_mode:
@@ -114,27 +105,24 @@ def run_repl(ctx_obj: dict) -> None:
                     break
                 line = line.strip()
             else:
-                project_name = project_manager.state.active_agent_id or "openbot"
-                modified = "*" if project_manager.state.history and project_manager.state.history[-1].get("action") else ""
-                prompt = skin.get_input(session, project_name=project_name, modified=bool(modified))
+                prompt = skin.get_input(session, project_name="openbot", modified=False)
                 line = prompt.strip()
-            
+
             if not line:
                 continue
-            
+
             if line.lower() in ("exit", "quit", "q"):
                 if not json_mode:
                     skin.print_goodbye()
                 break
-            
+
             if line.lower() in ("help", "h", "?"):
                 if not json_mode:
                     skin.help(get_command_dict())
                 continue
-            
-            # Parse and execute command
+
             execute_repl_command(line, json_mode, dry_run)
-            
+
         except (EOFError, KeyboardInterrupt):
             if not json_mode:
                 skin.print_goodbye()
@@ -149,10 +137,8 @@ def run_repl(ctx_obj: dict) -> None:
 def get_command_dict() -> dict:
     """Get command dictionary for REPL help."""
     return {
-        "agent": ["create <name> <provider> [--model MODEL] [--instructions TEXT]", "list", "get <id>", "activate <id>", "remove <id>", "message <id> <text>"],
-        "session": ["info", "save", "history"],
-        "server": ["start [--port PORT]", "stop", "status"],
-        "workspace": ["set <path>", "get"],
+        "server": ["start [--port PORT]", "stop", "status", "login-start <email> [--name NAME]", "login-verify <challenge> <code> [--name NAME]", "login-claim <claim> [--name NAME]", "set-name <name>", "mobile-connect", "logout"],
+        "dev": ["instances", "pages [--instance ID] [--port PORT]", "snapshot [--instance ID] [--port PORT] [--wait-for ROLE,NAME]", "click --role ROLE --name NAME [--instance ID] [--port PORT] [--wait-for ROLE,NAME] [--exact] [--allow-mutations]", "type --role ROLE --name NAME --text TEXT [--instance ID] [--port PORT] [--wait-for ROLE,NAME] [--exact] [--submit] [--allow-mutations]", "screenshot [--instance ID] [--port PORT] [--wait-for ROLE,NAME] [--out PATH]", "record [--instance ID] [--port PORT] [--wait-for ROLE,NAME] [--duration MS] [--out PATH]", "cpu [--instance ID] [--port PORT] [--duration MS] [--interval MS] [--label LABEL] [--compare PATH] [--out PATH]", "memory [--instance ID] [--port PORT] [--label LABEL] [--heap-snapshot TARGET] [--out PATH]"],
         "system": ["exit", "help"],
     }
 
@@ -162,19 +148,15 @@ def execute_repl_command(line: str, json_mode: bool, dry_run: bool) -> None:
     parts = line.split()
     if not parts:
         return
-    
+
     cmd = parts[0].lower()
     args = parts[1:]
-    
+
     try:
-        if cmd == "agent":
-            handle_agent_repl(args, json_mode, dry_run)
-        elif cmd == "session":
-            handle_session_repl(args, json_mode)
-        elif cmd == "server":
+        if cmd == "server":
             handle_server_repl(args, json_mode)
-        elif cmd == "workspace":
-            handle_workspace_repl(args, json_mode)
+        elif cmd == "dev":
+            handle_dev_repl(args, json_mode)
         elif cmd in ("exit", "quit", "q"):
             raise EOFError
         else:
@@ -189,523 +171,356 @@ def execute_repl_command(line: str, json_mode: bool, dry_run: bool) -> None:
             skin.error(f"Error: {e}")
 
 
-def handle_agent_repl(args: list, json_mode: bool, dry_run: bool) -> None:
-    """Handle agent subcommands in REPL."""
-    if not args:
-        if json_mode:
-            print_json({"error": "agent requires subcommand: create, list, get, activate, remove, message"})
-        else:
-            skin.error("Usage: agent <create|list|get|activate|remove|message>")
-        return
-    
-    subcmd = args[0].lower()
-    subargs = args[1:]
-    
-    if subcmd == "create":
-        if len(subargs) < 2:
-            if json_mode:
-                print_json({"error": "agent create requires <name> <provider>"})
-            else:
-                skin.error("Usage: agent create <name> <provider> [--model MODEL] [--instructions TEXT]")
-            return
-        name, provider = subargs[0], subargs[1]
-        model = None
-        instructions = None
-        for i, arg in enumerate(subargs[2:]):
-            if arg == "--model" and i + 1 < len(subargs) - 2:
-                model = subargs[i + 3]
-            elif arg == "--instructions" and i + 1 < len(subargs) - 2:
-                instructions = subargs[i + 3]
-        
-        try:
-            agent = project_manager.create_agent(name, provider, model, instructions, auto_save=not dry_run)
-            result = {"id": agent.id, "name": agent.name, "provider": agent.provider, "model": agent.model}
-            if json_mode:
-                print_json(result)
-            else:
-                skin.success(f"Created agent: {agent.name} ({agent.id}) [{provider}]")
-        except Exception as e:
-            if json_mode:
-                print_json({"error": str(e)})
-            else:
-                skin.error(str(e))
-    
-    elif subcmd == "list":
-        agents = project_manager.list_agents()
-        result = [{"id": a.id, "name": a.name, "provider": a.provider, "model": a.model, "status": a.status} for a in agents]
-        if json_mode:
-            print_json({"agents": result})
-        else:
-            if agents:
-                skin.table(["ID", "Name", "Provider", "Model", "Status"], 
-                          [[a.id, a.name, a.provider, a.model or "-", a.status] for a in agents])
-            else:
-                skin.info("No agents created yet")
-    
-    elif subcmd == "get":
-        if not subargs:
-            if json_mode:
-                print_json({"error": "agent get requires <id>"})
-            else:
-                skin.error("Usage: agent get <id>")
-            return
-        agent = project_manager.get_agent(subargs[0])
-        if agent:
-            result = {"id": agent.id, "name": agent.name, "provider": agent.provider, "model": agent.model, "instructions": agent.instructions, "workspace": agent.workspace_path, "status": agent.status}
-            if json_mode:
-                print_json(result)
-            else:
-                skin.table(["Property", "Value"], list(result.items()))
-        else:
-            if json_mode:
-                print_json({"error": "Agent not found"})
-            else:
-                skin.error("Agent not found")
-    
-    elif subcmd == "activate":
-        if not subargs:
-            if json_mode:
-                print_json({"error": "agent activate requires <id>"})
-            else:
-                skin.error("Usage: agent activate <id>")
-            return
-        if project_manager.set_active_agent(subargs[0]):
-            if not dry_run:
-                project_manager.save()
-            if json_mode:
-                print_json({"activated": subargs[0]})
-            else:
-                skin.success(f"Activated agent: {subargs[0]}")
-        else:
-            if json_mode:
-                print_json({"error": "Agent not found"})
-            else:
-                skin.error("Agent not found")
-    
-    elif subcmd == "remove":
-        if not subargs:
-            if json_mode:
-                print_json({"error": "agent remove requires <id>"})
-            else:
-                skin.error("Usage: agent remove <id>")
-            return
-        if project_manager.remove_agent(subargs[0]):
-            if not dry_run:
-                project_manager.save()
-            if json_mode:
-                print_json({"removed": subargs[0]})
-            else:
-                skin.success(f"Removed agent: {subargs[0]}")
-        else:
-            if json_mode:
-                print_json({"error": "Agent not found"})
-            else:
-                skin.error("Agent not found")
-    
-    elif subcmd == "message":
-        if len(subargs) < 2:
-            if json_mode:
-                print_json({"error": "agent message requires <id> <text>"})
-            else:
-                skin.error("Usage: agent message <id> <text>")
-            return
-        agent_id = subargs[0]
-        message = " ".join(subargs[1:])
-        
-        # Try to send via ACP
-        try:
-            backend = get_backend()
-            if not backend.is_available():
-                if json_mode:
-                    print_json({"error": "OpenBot not installed. Install from GitHub releases."})
-                else:
-                    skin.error("OpenBot not installed. Install from GitHub releases.")
-                return
-            
-            result = backend.send_message(agent_id, message)
-            if json_mode:
-                print_json(result)
-            else:
-                skin.success("Message sent")
-                if isinstance(result, dict) and "content" in result:
-                    click.echo(result["content"])
-        except Exception as e:
-            if json_mode:
-                print_json({"error": str(e)})
-            else:
-                skin.error(f"Failed to send message: {e}")
-    
-    else:
-        if json_mode:
-            print_json({"error": f"Unknown agent subcommand: {subcmd}"})
-        else:
-            skin.error(f"Unknown agent subcommand: {subcmd}")
-
-
-def handle_session_repl(args: list, json_mode: bool) -> None:
-    """Handle session subcommands in REPL."""
-    if not args:
-        if json_mode:
-            print_json({"error": "session requires subcommand: info, save, history"})
-        else:
-            skin.error("Usage: session <info|save|history>")
-        return
-    
-    subcmd = args[0].lower()
-    
-    if subcmd == "info":
-        state = project_manager.state
-        result = {
-            "session_id": state.session_id,
-            "created_at": state.created_at,
-            "updated_at": state.updated_at,
-            "active_agent": state.active_agent_id,
-            "agent_count": len(state.agents),
-            "history_count": len(state.history),
-        }
-        if json_mode:
-            print_json(result)
-        else:
-            skin.table(["Property", "Value"], list(result.items()))
-    
-    elif subcmd == "save":
-        project_manager.save()
-        if json_mode:
-            print_json({"saved": True, "path": str(project_manager.session_path)})
-        else:
-            skin.success(f"Session saved to {project_manager.session_path}")
-    
-    elif subcmd == "history":
-        state = project_manager.state
-        result = {"history": state.history}
-        if json_mode:
-            print_json(result)
-        else:
-            if state.history:
-                for i, entry in enumerate(state.history):
-                    click.echo(f"  {i+1}. [{entry['timestamp']}] {entry['action']}")
-            else:
-                skin.info("No history")
-    
-    else:
-        if json_mode:
-            print_json({"error": f"Unknown session subcommand: {subcmd}"})
-        else:
-            skin.error(f"Unknown session subcommand: {subcmd}")
-
-
 def handle_server_repl(args: list, json_mode: bool) -> None:
     """Handle server subcommands in REPL."""
     if not args:
         if json_mode:
-            print_json({"error": "server requires subcommand: start, stop, status"})
+            print_json({"error": "server requires subcommand: start, stop, status, login-start, login-verify, login-claim, set-name, mobile-connect, logout"})
         else:
-            skin.error("Usage: server <start|stop|status>")
+            skin.error("Usage: server <start|stop|status|login-start|login-verify|login-claim|set-name|mobile-connect|logout>")
         return
-    
+
     subcmd = args[0].lower()
-    
+    subargs = args[1:]
+
     try:
         backend = get_backend()
-        if not backend.is_available():
+
+        if subcmd == "start":
+            port = None
+            for i, arg in enumerate(subargs):
+                if arg == "--port" and i + 1 < len(subargs):
+                    port = int(subargs[i + 1])
+            result = backend.server_start(port)
             if json_mode:
-                print_json({"error": "OpenBot not installed"})
+                print_json(result)
             else:
-                skin.error("OpenBot not installed")
-            return
+                skin.success(f"Server started (PID: {result.get('pid')})")
+
+        elif subcmd == "stop":
+            result = backend.server_stop()
+            if json_mode:
+                print_json(result)
+            else:
+                skin.success("Server stopped")
+
+        elif subcmd == "status":
+            result = backend.server_status()
+            if json_mode:
+                print_json(result)
+            else:
+                skin.table(["Key", "Value"], list(result.items()))
+
+        elif subcmd == "login-start":
+            if not subargs:
+                if json_mode:
+                    print_json({"error": "login-start requires <email>"})
+                else:
+                    skin.error("Usage: server login-start <email> [--name NAME]")
+                return
+            email = subargs[0]
+            name = None
+            for i, arg in enumerate(subargs[1:]):
+                if arg == "--name" and i + 1 < len(subargs) - 1:
+                    name = subargs[i + 2]
+            result = backend.server_login_start(email, name)
+            if json_mode:
+                print_json(result)
+            else:
+                skin.success("Login started")
+                if result:
+                    skin.table(["Key", "Value"], list(result.items()))
+
+        elif subcmd == "login-verify":
+            if len(subargs) < 2:
+                if json_mode:
+                    print_json({"error": "login-verify requires <challenge> <code>"})
+                else:
+                    skin.error("Usage: server login-verify <challenge> <code> [--name NAME]")
+                return
+            challenge, code = subargs[0], subargs[1]
+            name = None
+            for i, arg in enumerate(subargs[2:]):
+                if arg == "--name" and i + 1 < len(subargs) - 2:
+                    name = subargs[i + 3]
+            result = backend.server_login_verify(challenge, code, name)
+            if json_mode:
+                print_json(result)
+            else:
+                skin.success("Login verified")
+                if result:
+                    skin.table(["Key", "Value"], list(result.items()))
+
+        elif subcmd == "login-claim":
+            if not subargs:
+                if json_mode:
+                    print_json({"error": "login-claim requires <claim>"})
+                else:
+                    skin.error("Usage: server login-claim <claim> [--name NAME]")
+                return
+            claim = subargs[0]
+            name = None
+            for i, arg in enumerate(subargs[1:]):
+                if arg == "--name" and i + 1 < len(subargs) - 1:
+                    name = subargs[i + 2]
+            result = backend.server_login_claim(claim, name)
+            if json_mode:
+                print_json(result)
+            else:
+                skin.success("Login claimed")
+                if result:
+                    skin.table(["Key", "Value"], list(result.items()))
+
+        elif subcmd == "set-name":
+            if not subargs:
+                if json_mode:
+                    print_json({"error": "set-name requires <name>"})
+                else:
+                    skin.error("Usage: server set-name <name>")
+                return
+            result = backend.server_set_name(subargs[0])
+            if json_mode:
+                print_json(result)
+            else:
+                skin.success("Name set")
+                if result:
+                    skin.table(["Key", "Value"], list(result.items()))
+
+        elif subcmd == "mobile-connect":
+            result = backend.server_mobile_connect()
+            if json_mode:
+                print_json(result)
+            else:
+                skin.success("Mobile connect created")
+                if result and "qr" in result:
+                    skin.info("QR code generated (base64)")
+
+        elif subcmd == "logout":
+            result = backend.server_logout()
+            if json_mode:
+                print_json(result)
+            else:
+                skin.success("Logged out")
+
+        else:
+            if json_mode:
+                print_json({"error": f"Unknown server subcommand: {subcmd}"})
+            else:
+                skin.error(f"Unknown server subcommand: {subcmd}")
+
     except Exception as e:
         if json_mode:
-            print_json({"error": str(e)})
+            print_json({"error": str(e), "type": type(e).__name__})
         else:
-            skin.error(str(e))
-        return
-    
-    if subcmd == "start":
-        port = None
-        for i, arg in enumerate(args[1:]):
-            if arg == "--port" and i + 1 < len(args) - 1:
-                port = int(args[i + 2])
-        result = backend.start_server(port=port)
-        if json_mode:
-            print_json(result)
-        else:
-            skin.success(f"Server started (PID: {result.get('pid')})")
-    
-    elif subcmd == "stop":
-        result = backend.stop_server()
-        if json_mode:
-            print_json(result)
-        else:
-            skin.success("Server stopped")
-    
-    elif subcmd == "status":
-        # Just check if backend is available
-        result = {"available": True}
-        if json_mode:
-            print_json(result)
-        else:
-            skin.info("OpenBot backend available")
-    
-    else:
-        if json_mode:
-            print_json({"error": f"Unknown server subcommand: {subcmd}"})
-        else:
-            skin.error(f"Unknown server subcommand: {subcmd}")
+            skin.error(f"Error: {e}")
 
 
-def handle_workspace_repl(args: list, json_mode: bool) -> None:
-    """Handle workspace subcommands in REPL."""
+def handle_dev_repl(args: list, json_mode: bool) -> None:
+    """Handle dev automation subcommands in REPL."""
     if not args:
         if json_mode:
-            print_json({"error": "workspace requires subcommand: set, get"})
+            print_json({"error": "dev requires subcommand: instances, pages, snapshot, click, type, screenshot, record, cpu, memory"})
         else:
-            skin.error("Usage: workspace <set|get>")
+            skin.error("Usage: dev <instances|pages|snapshot|click|type|screenshot|record|cpu|memory>")
         return
-    
+
     subcmd = args[0].lower()
-    
-    if subcmd == "set":
-        if len(args) < 2:
+    subargs = args[1:]
+
+    try:
+        backend = get_backend()
+
+        # Parse common args
+        instance = None
+        port = None
+        wait_for = None
+        exact = False
+        allow_mutations = False
+        for i, arg in enumerate(subargs):
+            if arg == "--instance" and i + 1 < len(subargs):
+                instance = subargs[i + 1]
+            elif arg == "--port" and i + 1 < len(subargs):
+                port = int(subargs[i + 1])
+            elif arg == "--wait-for" and i + 1 < len(subargs):
+                wait_for = subargs[i + 1]
+            elif arg == "--exact":
+                exact = True
+            elif arg == "--allow-mutations":
+                allow_mutations = True
+
+        if subcmd == "instances":
+            result = backend.dev_instances()
             if json_mode:
-                print_json({"error": "workspace set requires <path>"})
+                print_json(result)
             else:
-                skin.error("Usage: workspace set <path>")
-            return
-        project_manager.state.workspace_path = args[1]
-        project_manager.save()
-        if json_mode:
-            print_json({"workspace": args[1]})
-        else:
-            skin.success(f"Workspace set to: {args[1]}")
-    
-    elif subcmd == "get":
-        ws = project_manager.state.workspace_path
-        if json_mode:
-            print_json({"workspace": ws})
-        else:
-            if ws:
-                skin.info(f"Workspace: {ws}")
+                data = result.get("instances", [])
+                if data:
+                    skin.table(["ID", "Service", "Port", "PID", "Project"],
+                              [[d.get("instanceId", ""), d.get("service", ""), str(d.get("remoteDebuggingPort", "")), str(d.get("pid", "")), d.get("projectRoot", "")] for d in data])
+                else:
+                    skin.info("No dev instances running")
+
+        elif subcmd == "pages":
+            result = backend.dev_pages(instance, port)
+            if json_mode:
+                print_json(result)
             else:
-                skin.info("No workspace set")
-    
-    else:
-        if json_mode:
-            print_json({"error": f"Unknown workspace subcommand: {subcmd}"})
+                data = result.get("pages", [])
+                if data:
+                    skin.table(["ID", "URL", "Title"],
+                              [[d.get("id", ""), d.get("url", ""), d.get("title", "")] for d in data])
+                else:
+                    skin.info("No pages found")
+
+        elif subcmd == "snapshot":
+            result = backend.dev_snapshot(instance, port, wait_for)
+            if json_mode:
+                print_json(result)
+            else:
+                skin.success("Snapshot taken")
+                skin.table(["Key", "Value"], list(result.items()))
+
+        elif subcmd == "click":
+            if len(subargs) < 4 or subargs[0] != "--role" or subargs[2] != "--name":
+                if json_mode:
+                    print_json({"error": "click requires --role ROLE --name NAME"})
+                else:
+                    skin.error("Usage: dev click --role ROLE --name NAME [--instance ID] [--port PORT] [--wait-for ROLE,NAME] [--exact] [--allow-mutations]")
+                return
+            role = subargs[1]
+            name = subargs[3]
+            result = backend.dev_click(role, name, instance, port, wait_for, exact, allow_mutations)
+            if json_mode:
+                print_json(result)
+            else:
+                skin.success(f"Clicked {role} '{name}'")
+                if result:
+                    skin.table(["Key", "Value"], list(result.items()))
+
+        elif subcmd == "type":
+            if len(subargs) < 6 or subargs[0] != "--role" or subargs[2] != "--name" or subargs[4] != "--text":
+                if json_mode:
+                    print_json({"error": "type requires --role ROLE --name NAME --text TEXT"})
+                else:
+                    skin.error("Usage: dev type --role ROLE --name NAME --text TEXT [--instance ID] [--port PORT] [--wait-for ROLE,NAME] [--exact] [--submit] [--allow-mutations]")
+                return
+            role = subargs[1]
+            name = subargs[3]
+            text = subargs[5]
+            submit = False
+            for i, arg in enumerate(subargs):
+                if arg == "--submit":
+                    submit = True
+            result = backend.dev_type(role, name, text, instance, port, wait_for, exact, submit, allow_mutations)
+            if json_mode:
+                print_json(result)
+            else:
+                skin.success(f"Typed in {role} '{name}'")
+                if result:
+                    skin.table(["Key", "Value"], list(result.items()))
+
+        elif subcmd == "screenshot":
+            out = None
+            for i, arg in enumerate(subargs):
+                if arg == "--out" and i + 1 < len(subargs):
+                    out = subargs[i + 1]
+            result = backend.dev_screenshot(instance, port, wait_for, out)
+            if json_mode:
+                print_json(result)
+            else:
+                skin.success("Screenshot taken")
+                if result:
+                    skin.table(["Key", "Value"], list(result.items()))
+
+        elif subcmd == "record":
+            duration = 60000
+            out = None
+            for i, arg in enumerate(subargs):
+                if arg == "--duration" and i + 1 < len(subargs):
+                    duration = int(subargs[i + 1])
+                elif arg == "--out" and i + 1 < len(subargs):
+                    out = subargs[i + 1]
+            result = backend.dev_record(instance, port, wait_for, duration, out)
+            if json_mode:
+                print_json(result)
+            else:
+                skin.success("Recording completed")
+                if result:
+                    skin.table(["Key", "Value"], list(result.items()))
+
+        elif subcmd == "cpu":
+            duration = 60000
+            interval = 5000
+            label = "run"
+            compare = None
+            out = None
+            for i, arg in enumerate(subargs):
+                if arg == "--duration" and i + 1 < len(subargs):
+                    duration = int(subargs[i + 1])
+                elif arg == "--interval" and i + 1 < len(subargs):
+                    interval = int(subargs[i + 1])
+                elif arg == "--label" and i + 1 < len(subargs):
+                    label = subargs[i + 1]
+                elif arg == "--compare" and i + 1 < len(subargs):
+                    compare = subargs[i + 1]
+                elif arg == "--out" and i + 1 < len(subargs):
+                    out = subargs[i + 1]
+            result = backend.dev_cpu(instance, port, duration, interval, label, compare, out)
+            if json_mode:
+                print_json(result)
+            else:
+                skin.success("CPU profiling completed")
+                if result:
+                    skin.table(["Key", "Value"], list(result.items()))
+
+        elif subcmd == "memory":
+            label = "run"
+            heap_snapshot = None
+            out = None
+            for i, arg in enumerate(subargs):
+                if arg == "--label" and i + 1 < len(subargs):
+                    label = subargs[i + 1]
+                elif arg == "--heap-snapshot" and i + 1 < len(subargs):
+                    heap_snapshot = subargs[i + 1]
+                elif arg == "--out" and i + 1 < len(subargs):
+                    out = subargs[i + 1]
+            result = backend.dev_memory(instance, port, label, heap_snapshot, out)
+            if json_mode:
+                print_json(result)
+            else:
+                skin.success("Memory profiling completed")
+                if result:
+                    skin.table(["Key", "Value"], list(result.items()))
+
         else:
-            skin.error(f"Unknown workspace subcommand: {subcmd}")
+            if json_mode:
+                print_json({"error": f"Unknown dev subcommand: {subcmd}"})
+            else:
+                skin.error(f"Unknown dev subcommand: {subcmd}")
+
+    except Exception as e:
+        if json_mode:
+            print_json({"error": str(e), "type": type(e).__name__})
+        else:
+            skin.error(f"Error: {e}")
 
 
 # Click subcommands for one-shot usage
 
-@cli.group()
-def agent() -> None:
-    """Agent management commands."""
-    pass
-
-
-@agent.command()
-@click.argument("name")
-@click.argument("provider", type=click.Choice(["codex", "claude", "grok", "opencode", "cursor", "cline", "kimi", "devin", "copilot", "mistral", "hermes", "antigravity"]))
-@click.option("--model", help="Model to use")
-@click.option("--instructions", help="Agent instructions")
-@click.option("--workspace", type=click.Path(), help="Workspace path")
-@click.pass_context
-def create(ctx: click.Context, name: str, provider: str, model: Optional[str], instructions: Optional[str], workspace: Optional[str]) -> None:
-    """Create a new agent."""
-    try:
-        agent = project_manager.create_agent(name, provider, model, instructions, workspace, auto_save=not ctx.obj.get("dry_run"))
-        result = {"id": agent.id, "name": agent.name, "provider": agent.provider, "model": agent.model}
-        if ctx.obj.get("json"):
-            print_json(result)
-        else:
-            skin.success(f"Created agent: {agent.name} ({agent.id}) [{provider}]")
-    except Exception as e:
-        if ctx.obj.get("json"):
-            print_json({"error": str(e)})
-        else:
-            skin.error(str(e))
-        sys.exit(1)
-
-
-@agent.command()
-@click.pass_context
-def list(ctx: click.Context) -> None:
-    """List all agents."""
-    agents = project_manager.list_agents()
-    result = [{"id": a.id, "name": a.name, "provider": a.provider, "model": a.model, "status": a.status} for a in agents]
-    if ctx.obj.get("json"):
-        print_json({"agents": result})
-    else:
-        if agents:
-            skin.table(["ID", "Name", "Provider", "Model", "Status"], 
-                      [[a.id, a.name, a.provider, a.model or "-", a.status] for a in agents])
-        else:
-            skin.info("No agents created yet")
-
-
-@agent.command()
-@click.argument("agent_id")
-@click.pass_context
-def get(ctx: click.Context, agent_id: str) -> None:
-    """Get agent details."""
-    agent = project_manager.get_agent(agent_id)
-    if agent:
-        result = {"id": agent.id, "name": agent.name, "provider": agent.provider, "model": agent.model, "instructions": agent.instructions, "workspace": agent.workspace_path, "status": agent.status}
-        if ctx.obj.get("json"):
-            print_json(result)
-        else:
-            skin.table(["Property", "Value"], list(result.items()))
-    else:
-        if ctx.obj.get("json"):
-            print_json({"error": "Agent not found"})
-        else:
-            skin.error("Agent not found")
-        sys.exit(1)
-
-
-@agent.command()
-@click.argument("agent_id")
-@click.pass_context
-def activate(ctx: click.Context, agent_id: str) -> None:
-    """Set active agent."""
-    if project_manager.set_active_agent(agent_id):
-        if not ctx.obj.get("dry_run"):
-            project_manager.save()
-        if ctx.obj.get("json"):
-            print_json({"activated": agent_id})
-        else:
-            skin.success(f"Activated agent: {agent_id}")
-    else:
-        if ctx.obj.get("json"):
-            print_json({"error": "Agent not found"})
-        else:
-            skin.error("Agent not found")
-        sys.exit(1)
-
-
-@agent.command()
-@click.argument("agent_id")
-@click.pass_context
-def remove(ctx: click.Context, agent_id: str) -> None:
-    """Remove an agent."""
-    if project_manager.remove_agent(agent_id):
-        if not ctx.obj.get("dry_run"):
-            project_manager.save()
-        if ctx.obj.get("json"):
-            print_json({"removed": agent_id})
-        else:
-            skin.success(f"Removed agent: {agent_id}")
-    else:
-        if ctx.obj.get("json"):
-            print_json({"error": "Agent not found"})
-        else:
-            skin.error("Agent not found")
-        sys.exit(1)
-
-
-@agent.command()
-@click.argument("agent_id")
-@click.argument("message")
-@click.pass_context
-def message(ctx: click.Context, agent_id: str, message: str) -> None:
-    """Send message to agent via ACP."""
-    try:
-        backend = get_backend()
-        if not backend.is_available():
-            if ctx.obj.get("json"):
-                print_json({"error": "OpenBot not installed"})
-            else:
-                skin.error("OpenBot not installed")
-            sys.exit(1)
-        
-        result = backend.send_message(agent_id, message)
-        if ctx.obj.get("json"):
-            print_json(result)
-        else:
-            skin.success("Message sent")
-            if isinstance(result, dict) and "content" in result:
-                click.echo(result["content"])
-    except Exception as e:
-        if ctx.obj.get("json"):
-            print_json({"error": str(e)})
-        else:
-            skin.error(f"Failed: {e}")
-        sys.exit(1)
-
-
-@cli.group()
-def session() -> None:
-    """Session management commands."""
-    pass
-
-
-@session.command()
-@click.pass_context
-def info(ctx: click.Context) -> None:
-    """Show session info."""
-    state = project_manager.state
-    result = {
-        "session_id": state.session_id,
-        "created_at": state.created_at,
-        "updated_at": state.updated_at,
-        "active_agent": state.active_agent_id,
-        "agent_count": len(state.agents),
-        "history_count": len(state.history),
-    }
-    if ctx.obj.get("json"):
-        print_json(result)
-    else:
-        skin.table(["Property", "Value"], list(result.items()))
-
-
-@session.command()
-@click.pass_context
-def save(ctx: click.Context) -> None:
-    """Save session to file."""
-    project_manager.save()
-    if ctx.obj.get("json"):
-        print_json({"saved": True, "path": str(project_manager.session_path)})
-    else:
-        skin.success(f"Session saved to {project_manager.session_path}")
-
-
-@session.command()
-@click.pass_context
-def history(ctx: click.Context) -> None:
-    """Show command history."""
-    state = project_manager.state
-    if ctx.obj.get("json"):
-        print_json({"history": state.history})
-    else:
-        if state.history:
-            for i, entry in enumerate(state.history):
-                click.echo(f"  {i+1}. [{entry['timestamp']}] {entry['action']}")
-        else:
-            skin.info("No history")
-
-
-@cli.group()
+@click.group()
 def server() -> None:
-    """OpenBot server commands."""
+    """OpenBot Server Mode (Unix socket HTTP API) commands."""
     pass
 
 
 @server.command()
-@click.option("--port", type=int, help="Port to run server on")
-@click.option("--workspace", type=click.Path(), help="Workspace path")
+@click.option("--port", type=int, help="Setup page port")
 @click.pass_context
-def start(ctx: click.Context, port: Optional[int], workspace: Optional[str]) -> None:
-    """Start OpenBot server (headless)."""
+def server_start(ctx: click.Context, port: Optional[int]) -> None:
+    """Start OpenBot Server Mode (headless)."""
     try:
         backend = get_backend()
-        if not backend.is_available():
-            if ctx.obj.get("json"):
-                print_json({"error": "OpenBot not installed"})
-            else:
-                skin.error("OpenBot not installed")
-            sys.exit(1)
-        
-        result = backend.start_server(workspace, port or 0)
+        result = backend.server_start(port)
         if ctx.obj.get("json"):
             print_json(result)
         else:
@@ -720,11 +535,11 @@ def start(ctx: click.Context, port: Optional[int], workspace: Optional[str]) -> 
 
 @server.command()
 @click.pass_context
-def stop(ctx: click.Context) -> None:
-    """Stop OpenBot server."""
+def server_stop(ctx: click.Context) -> None:
+    """Stop OpenBot Server Mode."""
     try:
         backend = get_backend()
-        result = backend.stop_server()
+        result = backend.server_stop()
         if ctx.obj.get("json"):
             print_json(result)
         else:
@@ -739,18 +554,15 @@ def stop(ctx: click.Context) -> None:
 
 @server.command()
 @click.pass_context
-def status(ctx: click.Context) -> None:
-    """Check server status."""
+def server_status(ctx: click.Context) -> None:
+    """Check Server Mode status."""
     try:
         backend = get_backend()
-        result = {"available": backend.is_available()}
+        result = backend.server_status()
         if ctx.obj.get("json"):
             print_json(result)
         else:
-            if result["available"]:
-                skin.info("OpenBot backend available")
-            else:
-                skin.warning("OpenBot not installed")
+            skin.table(["Key", "Value"], list(result.items()))
     except Exception as e:
         if ctx.obj.get("json"):
             print_json({"error": str(e)})
@@ -759,37 +571,378 @@ def status(ctx: click.Context) -> None:
         sys.exit(1)
 
 
-@cli.group()
-def workspace() -> None:
-    """Workspace management commands."""
+@server.command()
+@click.argument("email")
+@click.option("--name", help="Server name")
+@click.pass_context
+def server_login_start(ctx: click.Context, email: str, name: Optional[str]) -> None:
+    """Start login flow."""
+    try:
+        backend = get_backend()
+        result = backend.server_login_start(email, name)
+        if ctx.obj.get("json"):
+            print_json(result)
+        else:
+            skin.success("Login started")
+            if result:
+                skin.table(["Key", "Value"], list(result.items()))
+    except Exception as e:
+        if ctx.obj.get("json"):
+            print_json({"error": str(e)})
+        else:
+            skin.error(str(e))
+        sys.exit(1)
+
+
+@server.command()
+@click.argument("challenge")
+@click.argument("code")
+@click.option("--name", help="Server name")
+@click.pass_context
+def server_login_verify(ctx: click.Context, challenge: str, code: str, name: Optional[str]) -> None:
+    """Verify login code."""
+    try:
+        backend = get_backend()
+        result = backend.server_login_verify(challenge, code, name)
+        if ctx.obj.get("json"):
+            print_json(result)
+        else:
+            skin.success("Login verified")
+            if result:
+                skin.table(["Key", "Value"], list(result.items()))
+    except Exception as e:
+        if ctx.obj.get("json"):
+            print_json({"error": str(e)})
+        else:
+            skin.error(str(e))
+        sys.exit(1)
+
+
+@server.command()
+@click.argument("claim")
+@click.option("--name", help="Server name")
+@click.pass_context
+def server_login_claim(ctx: click.Context, claim: str, name: Optional[str]) -> None:
+    """Claim login with server claim."""
+    try:
+        backend = get_backend()
+        result = backend.server_login_claim(claim, name)
+        if ctx.obj.get("json"):
+            print_json(result)
+        else:
+            skin.success("Login claimed")
+            if result:
+                skin.table(["Key", "Value"], list(result.items()))
+    except Exception as e:
+        if ctx.obj.get("json"):
+            print_json({"error": str(e)})
+        else:
+            skin.error(str(e))
+        sys.exit(1)
+
+
+@server.command()
+@click.argument("name")
+@click.pass_context
+def server_set_name(ctx: click.Context, name: str) -> None:
+    """Set server name."""
+    try:
+        backend = get_backend()
+        result = backend.server_set_name(name)
+        if ctx.obj.get("json"):
+            print_json(result)
+        else:
+            skin.success("Name set")
+            if result:
+                skin.table(["Key", "Value"], list(result.items()))
+    except Exception as e:
+        if ctx.obj.get("json"):
+            print_json({"error": str(e)})
+        else:
+            skin.error(str(e))
+        sys.exit(1)
+
+
+@server.command()
+@click.pass_context
+def server_mobile_connect(ctx: click.Context) -> None:
+    """Create mobile connect QR."""
+    try:
+        backend = get_backend()
+        result = backend.server_mobile_connect()
+        if ctx.obj.get("json"):
+            print_json(result)
+        else:
+            skin.success("Mobile connect created")
+            if result and "qr" in result:
+                skin.info("QR code generated (base64)")
+    except Exception as e:
+        if ctx.obj.get("json"):
+            print_json({"error": str(e)})
+        else:
+            skin.error(str(e))
+        sys.exit(1)
+
+
+@server.command()
+@click.pass_context
+def server_logout(ctx: click.Context) -> None:
+    """Logout."""
+    try:
+        backend = get_backend()
+        result = backend.server_logout()
+        if ctx.obj.get("json"):
+            print_json(result)
+        else:
+            skin.success("Logged out")
+    except Exception as e:
+        if ctx.obj.get("json"):
+            print_json({"error": str(e)})
+        else:
+            skin.error(str(e))
+        sys.exit(1)
+
+
+@click.group()
+def dev() -> None:
+    """OpenBot Dev Automation (CDP-based browser automation) commands."""
     pass
 
 
-@workspace.command()
-@click.argument("path", type=click.Path(exists=True))
+@dev.command()
 @click.pass_context
-def set(ctx: click.Context, path: str) -> None:
-    """Set workspace path."""
-    project_manager.state.workspace_path = path
-    project_manager.save()
-    if ctx.obj.get("json"):
-        print_json({"workspace": path})
-    else:
-        skin.success(f"Workspace set to: {path}")
-
-
-@workspace.command()
-@click.pass_context
-def get(ctx: click.Context) -> None:
-    """Get current workspace path."""
-    ws = project_manager.state.workspace_path
-    if ctx.obj.get("json"):
-        print_json({"workspace": ws})
-    else:
-        if ws:
-            skin.info(f"Workspace: {ws}")
+def dev_instances(ctx: click.Context) -> None:
+    """List dev instances."""
+    try:
+        backend = get_backend()
+        result = backend.dev_instances()
+        if ctx.obj.get("json"):
+            print_json(result)
         else:
-            skin.info("No workspace set")
+            data = result.get("instances", [])
+            if data:
+                skin.table(["ID", "Service", "Port", "PID", "Project"],
+                          [[d.get("instanceId", ""), d.get("service", ""), str(d.get("remoteDebuggingPort", "")), str(d.get("pid", "")), d.get("projectRoot", "")] for d in data])
+            else:
+                skin.info("No dev instances running")
+    except Exception as e:
+        if ctx.obj.get("json"):
+            print_json({"error": str(e)})
+        else:
+            skin.error(str(e))
+        sys.exit(1)
+
+
+@dev.command()
+@click.option("--instance", help="Instance ID")
+@click.option("--port", type=int, help="Remote debugging port")
+@click.pass_context
+def dev_pages(ctx: click.Context, instance: Optional[str], port: Optional[int]) -> None:
+    """List pages in instance."""
+    try:
+        backend = get_backend()
+        result = backend.dev_pages(instance, port)
+        if ctx.obj.get("json"):
+            print_json(result)
+        else:
+            data = result.get("pages", [])
+            if data:
+                skin.table(["ID", "URL", "Title"],
+                          [[d.get("id", ""), d.get("url", ""), d.get("title", "")] for d in data])
+            else:
+                skin.info("No pages found")
+    except Exception as e:
+        if ctx.obj.get("json"):
+            print_json({"error": str(e)})
+        else:
+            skin.error(str(e))
+        sys.exit(1)
+
+
+@dev.command()
+@click.option("--instance", help="Instance ID")
+@click.option("--port", type=int, help="Remote debugging port")
+@click.option("--wait-for", help="Wait for role,name before snapshot")
+@click.pass_context
+def dev_snapshot(ctx: click.Context, instance: Optional[str], port: Optional[int], wait_for: Optional[str]) -> None:
+    """Take page snapshot."""
+    try:
+        backend = get_backend()
+        result = backend.dev_snapshot(instance, port, wait_for)
+        if ctx.obj.get("json"):
+            print_json(result)
+        else:
+            skin.success("Snapshot taken")
+            skin.table(["Key", "Value"], list(result.items()))
+    except Exception as e:
+        if ctx.obj.get("json"):
+            print_json({"error": str(e)})
+        else:
+            skin.error(str(e))
+        sys.exit(1)
+
+
+@dev.command()
+@click.option("--role", required=True, help="ARIA role")
+@click.option("--name", required=True, help="Element name")
+@click.option("--instance", help="Instance ID")
+@click.option("--port", type=int, help="Remote debugging port")
+@click.option("--wait-for", help="Wait for role,name before click")
+@click.option("--exact", is_flag=True, help="Exact name match")
+@click.option("--allow-mutations", is_flag=True, help="Allow mutations on non-named instance")
+@click.pass_context
+def dev_click(ctx: click.Context, role: str, name: str, instance: Optional[str], port: Optional[int], wait_for: Optional[str], exact: bool, allow_mutations: bool) -> None:
+    """Click element by role."""
+    try:
+        backend = get_backend()
+        result = backend.dev_click(role, name, instance, port, wait_for, exact, allow_mutations)
+        if ctx.obj.get("json"):
+            print_json(result)
+        else:
+            skin.success(f"Clicked {role} '{name}'")
+            if result:
+                skin.table(["Key", "Value"], list(result.items()))
+    except Exception as e:
+        if ctx.obj.get("json"):
+            print_json({"error": str(e)})
+        else:
+            skin.error(str(e))
+        sys.exit(1)
+
+
+@dev.command()
+@click.option("--role", required=True, help="ARIA role")
+@click.option("--name", required=True, help="Element name")
+@click.option("--text", required=True, help="Text to type")
+@click.option("--instance", help="Instance ID")
+@click.option("--port", type=int, help="Remote debugging port")
+@click.option("--wait-for", help="Wait for role,name before typing")
+@click.option("--exact", is_flag=True, help="Exact name match")
+@click.option("--submit", is_flag=True, help="Submit after typing (Enter)")
+@click.option("--allow-mutations", is_flag=True, help="Allow mutations on non-named instance")
+@click.pass_context
+def dev_type(ctx: click.Context, role: str, name: str, text: str, instance: Optional[str], port: Optional[int], wait_for: Optional[str], exact: bool, submit: bool, allow_mutations: bool) -> None:
+    """Type text into element."""
+    try:
+        backend = get_backend()
+        result = backend.dev_type(role, name, text, instance, port, wait_for, exact, submit, allow_mutations)
+        if ctx.obj.get("json"):
+            print_json(result)
+        else:
+            skin.success(f"Typed in {role} '{name}'")
+            if result:
+                skin.table(["Key", "Value"], list(result.items()))
+    except Exception as e:
+        if ctx.obj.get("json"):
+            print_json({"error": str(e)})
+        else:
+            skin.error(str(e))
+        sys.exit(1)
+
+
+@dev.command()
+@click.option("--instance", help="Instance ID")
+@click.option("--port", type=int, help="Remote debugging port")
+@click.option("--wait-for", help="Wait for role,name before screenshot")
+@click.option("--out", help="Output file path")
+@click.pass_context
+def dev_screenshot(ctx: click.Context, instance: Optional[str], port: Optional[int], wait_for: Optional[str], out: Optional[str]) -> None:
+    """Take screenshot."""
+    try:
+        backend = get_backend()
+        result = backend.dev_screenshot(instance, port, wait_for, out)
+        if ctx.obj.get("json"):
+            print_json(result)
+        else:
+            skin.success("Screenshot taken")
+            if result:
+                skin.table(["Key", "Value"], list(result.items()))
+    except Exception as e:
+        if ctx.obj.get("json"):
+            print_json({"error": str(e)})
+        else:
+            skin.error(str(e))
+        sys.exit(1)
+
+
+@dev.command()
+@click.option("--instance", help="Instance ID")
+@click.option("--port", type=int, help="Remote debugging port")
+@click.option("--wait-for", help="Wait for role,name before recording")
+@click.option("--duration", type=int, default=60000, help="Duration in ms")
+@click.option("--out", help="Output file path")
+@click.pass_context
+def dev_record(ctx: click.Context, instance: Optional[str], port: Optional[int], wait_for: Optional[str], duration: int, out: Optional[str]) -> None:
+    """Record video."""
+    try:
+        backend = get_backend()
+        result = backend.dev_record(instance, port, wait_for, duration, out)
+        if ctx.obj.get("json"):
+            print_json(result)
+        else:
+            skin.success("Recording completed")
+            if result:
+                skin.table(["Key", "Value"], list(result.items()))
+    except Exception as e:
+        if ctx.obj.get("json"):
+            print_json({"error": str(e)})
+        else:
+            skin.error(str(e))
+        sys.exit(1)
+
+
+@dev.command()
+@click.option("--instance", help="Instance ID")
+@click.option("--port", type=int, help="Remote debugging port")
+@click.option("--duration", type=int, default=60000, help="Duration in ms")
+@click.option("--interval", type=int, default=5000, help="Sampling interval in ms")
+@click.option("--label", default="run", help="Profile label")
+@click.option("--compare", help="Path to baseline report for comparison")
+@click.option("--out", help="Output file path")
+@click.pass_context
+def dev_cpu(ctx: click.Context, instance: Optional[str], port: Optional[int], duration: int, interval: int, label: str, compare: Optional[str], out: Optional[str]) -> None:
+    """Profile CPU."""
+    try:
+        backend = get_backend()
+        result = backend.dev_cpu(instance, port, duration, interval, label, compare, out)
+        if ctx.obj.get("json"):
+            print_json(result)
+        else:
+            skin.success("CPU profiling completed")
+            if result:
+                skin.table(["Key", "Value"], list(result.items()))
+    except Exception as e:
+        if ctx.obj.get("json"):
+            print_json({"error": str(e)})
+        else:
+            skin.error(str(e))
+        sys.exit(1)
+
+
+@dev.command()
+@click.option("--instance", help="Instance ID")
+@click.option("--port", type=int, help="Remote debugging port")
+@click.option("--label", default="run", help="Profile label")
+@click.option("--heap-snapshot", help="Target for heap snapshot (role,name)")
+@click.option("--out", help="Output file path")
+@click.pass_context
+def dev_memory(ctx: click.Context, instance: Optional[str], port: Optional[int], label: str, heap_snapshot: Optional[str], out: Optional[str]) -> None:
+    """Profile memory."""
+    try:
+        backend = get_backend()
+        result = backend.dev_memory(instance, port, label, heap_snapshot, out)
+        if ctx.obj.get("json"):
+            print_json(result)
+        else:
+            skin.success("Memory profiling completed")
+            if result:
+                skin.table(["Key", "Value"], list(result.items()))
+    except Exception as e:
+        if ctx.obj.get("json"):
+            print_json({"error": str(e)})
+        else:
+            skin.error(str(e))
+        sys.exit(1)
 
 
 @cli.command()
@@ -797,6 +950,11 @@ def get(ctx: click.Context) -> None:
 def repl(ctx: click.Context) -> None:
     """Enter interactive REPL mode."""
     run_repl(ctx.obj)
+
+
+# Register subcommand groups
+cli.add_command(server)
+cli.add_command(dev)
 
 
 if __name__ == "__main__":
