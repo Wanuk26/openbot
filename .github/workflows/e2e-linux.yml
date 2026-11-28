@@ -46,7 +46,7 @@ jobs:
           cache: 'pip'
           cache-dependency-path: 'requirements.txt'
 
-      - name: Install OpenBot (download and extract AppImage)
+      - name: Install OpenBot (download, extract, and run setup)
         run: |
           set -euo pipefail
           RELEASES=https://github.com/nightly-labs/openbot/releases
@@ -75,10 +75,16 @@ jobs:
           chmod 0700 "$work/OpenBot.AppImage"
           (cd "$work" && ./OpenBot.AppImage --appimage-extract >/dev/null)
           
-          # Install to /opt/openbot
-          sudo mkdir -p /opt/openbot
-          sudo cp -r "$work/squashfs-root"/* /opt/openbot/
-          sudo chmod +x /opt/openbot/AppRun
+          # Run the server setup script
+          setup="$work/squashfs-root/resources/hosting/openbot-server-setup"
+          if [ ! -f "$setup" ]; then
+            echo "Setup script not found at $setup"
+            ls -la "$work/squashfs-root/"
+            exit 1
+          fi
+          
+          # Run setup with current user
+          sudo bash "$setup" "$(whoami)" "$work/squashfs-root" ""
           
           # Add to PATH
           echo "/opt/openbot" | sudo tee /etc/profile.d/openbot.sh
