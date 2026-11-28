@@ -76,15 +76,17 @@ jobs:
           # Extract as root to avoid permission issues during cleanup
           sudo -E bash -c "cd '$work' && ./OpenBot.AppImage --appimage-extract >/dev/null"
 
-          # Fix ownership of extracted files
+          # Fix ownership and move to /opt/openbot
           sudo chown -R "$(whoami):$(whoami)" "$work/squashfs-root"
+          sudo rm -rf /opt/openbot
+          sudo mv "$work/squashfs-root" /opt/openbot
 
           # Create openbot wrapper script
           cat > /tmp/openbot << 'WRAPPER_EOF'
-#!/bin/bash
-cd "$work/squashfs-root"
-exec ./AppRun "$@"
-WRAPPER_EOF
+          #!/bin/bash
+          cd /opt/openbot
+          exec ./AppRun "$@"
+          WRAPPER_EOF
           chmod +x /tmp/openbot
           sudo mv /tmp/openbot /usr/local/bin/openbot
 
