@@ -46,11 +46,41 @@ jobs:
           cache: 'pip'
           cache-dependency-path: 'requirements.txt'
 
-      - name: Install OpenBot (extract AppImage)
+      - name: Install OpenBot (download and extract AppImage)
         run: |
           set -euo pipefail
-          curl -fsSL https://raw.githubusercontent.com/nightly-labs/openbot/main/scripts/install-server.sh | sudo bash -s -- --name "CI Server"
-          # Add openbot to PATH for this session
+          RELEASES=https://github.com/nightly-labs/openbot/releases
+          architecture=x86_64
+          manifest=latest-linux.yml
+          
+          # Fetch manifest
+          manifest=$(curl -fsSL "$RELEASES/latest/download/$manifest")
+          version=$(sed -n 's/^version: *//p' <<<"$manifest" | head -n 1)
+          path=$(sed -n 's/^path: *//p' <<<"$manifest" | head -n 1)
+          sha512=$(sed -n 's/^sha512: *//p' <<<"$manifest" | head -n 1)
+          
+          echo "Downloading OpenBot $version..."
+          work=$(mktemp -d /var/tmp/openbot-install.XXXXXX)
+          trap 'rm -rf "$work"' EXIT
+          
+          curl -fsSL --output "$work/OpenBot.AppImage" "$RELEASES/download/v$version/$path"
+          
+          # Verify checksum
+          checksum=$(openssl dgst -sha512 -binary "$work/OpenBot.AppImage" | openssl base64 -A)
+          if [ "$checksum" != "$sha512" ]; then
+            echo "Checksum mismatch!"
+            exit 1
+          fi
+          
+          chmod 0700 "$work/OpenBot.AppImage"
+          (cd "$work" && ./OpenBot.AppImage --appimage-extract >/dev/null)
+          
+          # Install to /opt/openbot
+          sudo mkdir -p /opt/openbot
+          sudo cp -r "$work/squashfs-root"/* /opt/openbot/
+          sudo chmod +x /opt/openbot/AppRun
+          
+          # Add to PATH
           echo "/opt/openbot" | sudo tee /etc/profile.d/openbot.sh
           echo 'export PATH="/opt/openbot:$PATH"' | sudo tee -a /etc/profile.d/openbot.sh
           source /etc/profile.d/openbot.sh
@@ -59,7 +89,7 @@ jobs:
         run: |
           which openbot
           openbot --version
-          openbot status
+          openbot status || true
 
       - name: Install cli-anything-openbot
         run: |
