@@ -87,6 +87,16 @@ jobs:
           echo "Running OpenBot server setup..."
           sudo bash "$setup" "$(whoami)" "$work/squashfs-root" "" 2>&1 | tee /tmp/setup.log
           
+          # Check if setup succeeded
+          if [ ! -f /opt/openbot/AppRun ]; then
+            echo "Setup failed - AppRun not found at /opt/openbot/AppRun"
+            echo "=== Setup log ==="
+            cat /tmp/setup.log
+            echo "=== End setup log ==="
+            ls -la /opt/ || true
+            exit 1
+          fi
+          
           # Add to PATH
           echo "/opt/openbot" | sudo tee /etc/profile.d/openbot.sh
           echo 'export PATH="/opt/openbot:$PATH"' | sudo tee -a /etc/profile.d/openbot.sh
