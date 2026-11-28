@@ -40,11 +40,11 @@ jobs:
           ls -la /dev/fuse
 
       - name: Setup Python
-              uses: actions/setup-python@v5
-              with:
-                python-version: '3.11'
-                cache: 'pip'
-                cache-dependency-path: 'requirements.txt'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: 'requirements.txt'
 
       - name: Install OpenBot
         run: |
