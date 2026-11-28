@@ -46,14 +46,20 @@ jobs:
           cache: 'pip'
           cache-dependency-path: 'requirements.txt'
 
-      - name: Install OpenBot
+      - name: Install OpenBot (extract AppImage)
         run: |
-          curl -fsSL https://raw.githubusercontent.com/nightly-labs/openbot/main/scripts/install-server.sh | sudo bash
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/nightly-labs/openbot/main/scripts/install-server.sh | sudo bash -s -- --name "CI Server"
+          # Add openbot to PATH for this session
+          echo "/opt/openbot" | sudo tee /etc/profile.d/openbot.sh
+          echo 'export PATH="/opt/openbot:$PATH"' | sudo tee -a /etc/profile.d/openbot.sh
+          source /etc/profile.d/openbot.sh
 
       - name: Verify OpenBot installation
         run: |
-          openbot --version
           which openbot
+          openbot --version
+          openbot status
 
       - name: Install cli-anything-openbot
         run: |
