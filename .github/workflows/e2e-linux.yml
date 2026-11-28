@@ -83,8 +83,9 @@ jobs:
             exit 1
           fi
           
-          # Run setup with current user
-          sudo bash "$setup" "$(whoami)" "$work/squashfs-root" ""
+          # Run setup with current user - capture output for debugging
+          echo "Running OpenBot server setup..."
+          sudo bash "$setup" "$(whoami)" "$work/squashfs-root" "" 2>&1 | tee /tmp/setup.log
           
           # Add to PATH
           echo "/opt/openbot" | sudo tee /etc/profile.d/openbot.sh
