@@ -46,7 +46,7 @@ jobs:
           cache: 'pip'
           cache-dependency-path: 'requirements.txt'
 
-      - name: Install OpenBot (download, extract, and run setup)
+      - name: Install OpenBot (download and extract AppImage)
         run: |
           set -euo pipefail
           RELEASES=https://github.com/nightly-labs/openbot/releases
@@ -79,27 +79,15 @@ jobs:
           # Fix ownership of extracted files
           sudo chown -R "$(whoami):$(whoami)" "$work/squashfs-root"
           
-          # Run the server setup script
-          setup="$work/squashfs-root/resources/hosting/openbot-server-setup"
-          if [ ! -f "$setup" ]; then
-            echo "Setup script not found at $setup"
-            ls -la "$work/squashfs-root/"
-            exit 1
-          fi
-          
-          # Run setup with current user
-          echo "Running OpenBot server setup..."
-          sudo bash "$setup" "$(whoami)" "$work/squashfs-root" "" 2>&1 | tee /tmp/setup.log
-          
-          # Check if setup succeeded
-          if [ ! -f /opt/openbot/AppRun ]; then
-            echo "Setup failed - AppRun not found at /opt/openbot/AppRun"
-            echo "=== Setup log ==="
-            cat /tmp/setup.log
-            echo "=== End setup log ==="
-            ls -la /opt/ || true
-            exit 1
-          fi
+          # Use AppRun directly from extracted AppImage (no setup script needed for CLI usage)
+          # Create openbot wrapper script
+          cat > /tmp/openbot << 'EOF'
+#!/bin/bash
+cd "$work/squashfs-root"
+exec ./AppRun "$@"
+EOF
+          chmod +x /tmp/openbot
+          sudo mv /tmp/openbot /usr/local/bin/openbot
           
           # Add to PATH
           echo "/opt/openbot" | sudo tee /etc/profile.d/openbot.sh
