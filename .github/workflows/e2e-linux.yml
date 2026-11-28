@@ -76,6 +76,9 @@ jobs:
           # Extract as root to avoid permission issues during cleanup
           sudo -E bash -c "cd '$work' && ./OpenBot.AppImage --appimage-extract >/dev/null"
           
+          # Fix ownership of extracted files
+          sudo chown -R "$(whoami):$(whoami)" "$work/squashfs-root"
+          
           # Run the server setup script
           setup="$work/squashfs-root/resources/hosting/openbot-server-setup"
           if [ ! -f "$setup" ]; then
