@@ -52,42 +52,42 @@ jobs:
           RELEASES=https://github.com/nightly-labs/openbot/releases
           architecture=x86_64
           manifest=latest-linux.yml
-          
+
           # Fetch manifest
           manifest=$(curl -fsSL "$RELEASES/latest/download/$manifest")
           version=$(sed -n 's/^version: *//p' <<<"$manifest" | head -n 1)
           path=$(sed -n 's/^path: *//p' <<<"$manifest" | head -n 1)
           sha512=$(sed -n 's/^sha512: *//p' <<<"$manifest" | head -n 1)
-          
+
           echo "Downloading OpenBot $version..."
           work=$(mktemp -d /var/tmp/openbot-install.XXXXXX)
           trap 'sudo rm -rf "$work"' EXIT
-          
+
           curl -fsSL --output "$work/OpenBot.AppImage" "$RELEASES/download/v$version/$path"
-          
+
           # Verify checksum
           checksum=$(openssl dgst -sha512 -binary "$work/OpenBot.AppImage" | openssl base64 -A)
           if [ "$checksum" != "$sha512" ]; then
             echo "Checksum mismatch!"
             exit 1
           fi
-          
+
           chmod 0700 "$work/OpenBot.AppImage"
           # Extract as root to avoid permission issues during cleanup
           sudo -E bash -c "cd '$work' && ./OpenBot.AppImage --appimage-extract >/dev/null"
-          
+
           # Fix ownership of extracted files
           sudo chown -R "$(whoami):$(whoami)" "$work/squashfs-root"
-          
-          # Create openbot wrapper script using AppRun directly
-          cat > /tmp/openbot << 'EOF'
+
+          # Create openbot wrapper script
+          cat > /tmp/openbot << 'WRAPPER_EOF'
 #!/bin/bash
 cd "$work/squashfs-root"
 exec ./AppRun "$@"
-EOF
+WRAPPER_EOF
           chmod +x /tmp/openbot
           sudo mv /tmp/openbot /usr/local/bin/openbot
-          
+
           # Add to PATH
           echo "/opt/openbot" | sudo tee /etc/profile.d/openbot.sh
           echo 'export PATH="/opt/openbot:$PATH"' | sudo tee -a /etc/profile.d/openbot.sh
