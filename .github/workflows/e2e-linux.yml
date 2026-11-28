@@ -61,7 +61,7 @@ jobs:
           
           echo "Downloading OpenBot $version..."
           work=$(mktemp -d /var/tmp/openbot-install.XXXXXX)
-          trap 'rm -rf "$work"' EXIT
+          trap 'sudo rm -rf "$work"' EXIT
           
           curl -fsSL --output "$work/OpenBot.AppImage" "$RELEASES/download/v$version/$path"
           
@@ -73,7 +73,8 @@ jobs:
           fi
           
           chmod 0700 "$work/OpenBot.AppImage"
-          (cd "$work" && ./OpenBot.AppImage --appimage-extract >/dev/null)
+          # Extract as root to avoid permission issues during cleanup
+          sudo -E bash -c "cd '$work' && ./OpenBot.AppImage --appimage-extract >/dev/null"
           
           # Run the server setup script
           setup="$work/squashfs-root/resources/hosting/openbot-server-setup"
@@ -83,7 +84,7 @@ jobs:
             exit 1
           fi
           
-          # Run setup with current user - capture output for debugging
+          # Run setup with current user
           echo "Running OpenBot server setup..."
           sudo bash "$setup" "$(whoami)" "$work/squashfs-root" "" 2>&1 | tee /tmp/setup.log
           
