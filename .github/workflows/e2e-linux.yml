@@ -5,10 +5,14 @@ on:
     branches: [main, master]
     paths:
       - 'agent-harness/**'
+      - '.github/workflows/e2e-linux.yml'
+      - 'requirements.txt'
   pull_request:
     branches: [main, master]
     paths:
       - 'agent-harness/**'
+      - '.github/workflows/e2e-linux.yml'
+      - 'requirements.txt'
   workflow_dispatch:
 
 jobs:
