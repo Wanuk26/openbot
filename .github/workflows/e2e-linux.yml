@@ -79,8 +79,7 @@ jobs:
           # Fix ownership of extracted files
           sudo chown -R "$(whoami):$(whoami)" "$work/squashfs-root"
           
-          # Use AppRun directly from extracted AppImage (no setup script needed for CLI usage)
-          # Create openbot wrapper script
+          # Create openbot wrapper script using AppRun directly
           cat > /tmp/openbot << 'EOF'
 #!/bin/bash
 cd "$work/squashfs-root"
